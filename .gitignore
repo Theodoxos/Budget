@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+apps/app/.dart_tool/
+apps/app/build/
+apps/app/.flutter-plugins
+apps/app/.flutter-plugins-dependencies
+apps/app/.packages
+apps/app/android/
+apps/app/ios/
+**/*.iml
+data/*.db-wal
+data/*.db-shm
+**/__pycache__/
+**/.venv/
+*.pyc
+.idea/
+.vscode/

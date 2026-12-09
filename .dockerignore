@@ -1,0 +1,7 @@
+target
+apps/app/.dart_tool
+apps/app/build
+data
+.git
+**/.venv
+**/__pycache__
