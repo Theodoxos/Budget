@@ -18,7 +18,7 @@ flowchart LR
   server --> banks
 ```
 
-Money, once the schema exists, is `i64` minor units. Dates are `YYYY-MM-DD`. Budget periods are `YYYY-MM`.
+Money, once the schema exists, is `i64` minor units. Dates are `YYYY-MM-DD`. The user builds a monthly budget. Weekly and daily amounts are calculated from that month, and they are recalculated when the month changes or when that month's income changes. There is no master budget. The user selects one of five budget types, and that type's rules build the monthly plan. Week and day amounts are calculated from it. The types are 50/30/20, envelope, pay yourself first, no-budget, and zero-based. Overview is the first screen and follows the budget workflow in [documents/requirements.md](documents/requirements.md).
 
 ## Phase 1: Planning
 
@@ -50,7 +50,7 @@ README.md           how to run the server and the app
 - The screens and the form those screens should follow
 - Currency, and that one person uses the file
 
-## Phase 2: Backend development
+## Phase 2: Backend development — Complete
 
 Turn the requirements into a database and an API. The Flutter UI in this phase only proves the API. Polished screens are Phase 3.
 
@@ -58,7 +58,7 @@ Turn the requirements into a database and an API. The Flutter UI in this phase o
 
 - Migrations in `crates/db`, applied by the server on startup, using rusqlite with bundled SQLite.
 - Tables follow `documents/requirements.md`. WAL mode. The file stays at `data/budget.db` in dev.
-- Budget math lives in `crates/core` with Rust tests.
+- Budget math lives in `crates/core` with Rust tests. That includes monthly income totals and the net worth calculator: total assets minus total liabilities, computed from account balances. There is no net worth table and no master-budget table.
 
 **Rust server**
 
@@ -75,7 +75,17 @@ Turn the requirements into a database and an API. The Flutter UI in this phase o
 
 The real app, still against the local Rust server.
 
-- Screens from the requirements: accounts, transactions, and the budget for a period.
+### Phase 3.1 — Dashboard and settings
+
+- The first screen is a dashboard for the current month. It shows total income, total spending, and net worth. It has no month slider and no budget-type controls.
+- Settings has a Budget settings section. A dropdown lists the five budget types, with the saved type selected. Changing the dropdown changes the form and does not save. Save writes that type's settings: 50/30/20 percentages and marked savings accounts, pay-yourself-first set-asides, or envelope carry-over. Zero-based and no-budget have no file-level rules on this form.
+- Weekly and daily breakdown switches stay on the Budget screen.
+
+The rest of this phase is not started:
+
+- The full Overview is still later. On an empty file it leads the first session: add an account and its opening balance, choose a budget type, accept or edit the default categories, then bring in transactions by a manual entry, a CSV import, or a Plaid sync. After that it shows the month’s budget plan, the financial goal, total income for each month, the planned amount assigned to each category, known recurring payments, and the net worth calculator. For an envelope category it shows Last month, This month, and Total. The server computes income, the plan totals, carry-over, net worth, and the count of uncategorized income and expense rows. Flutter only displays them. An uncategorized row is marked, and its amount still counts in the balance and in money in or money out.
+- The first login of a local calendar day writes one copy of the budget database. Later logins that day do not write another. A day with no login writes nothing. The user can restore one of those copies.
+- The other screens from the requirements: the budget for a period, accounts, and transactions.
 - Navigation, empty states, and error text when the server is down.
 - A custom theme and layout, with Material 3 as the widget toolkit.
 - Every save goes through the API. Flutter does not open SQLite.
@@ -86,7 +96,7 @@ Bring in history without a bank connection.
 
 - Manual entry stays on the Phase 3 screens.
 - CSV import on the server behind one importer interface, so a later bank source is another implementation of the same path.
-- Imported rows land in the Phase 2 tables. The UI shows a result: rows added and rows skipped.
+- Imported rows land in the Phase 2 tables. The UI shows a result: rows added and rows skipped. An imported income or expense with no category is marked uncategorized. Its amount still counts.
 
 ## Phase 5: Hosting
 
@@ -98,9 +108,9 @@ The same server, on a desktop or on a machine you host.
 
 ## Phase 6: Financial institutions
 
-- Server-side connections for SimpleFIN (US) and GoCardless Bank Account Data (EU and UK), using the Phase 4 importer interface.
-- Tokens stay in the server process. Flutter only starts a sync and shows the result.
-- Plaid stays out because of cost and approval for a personal app.
+- Server-side connections for Plaid (US) and GoCardless Bank Account Data (EU and UK), using the Phase 4 importer interface.
+- Plaid Link runs in the client. The server creates the link token, exchanges the public token, and stores the access token. The user sets the first month to import, and transactions before that month are not downloaded. Flutter starts the link and a sync, then shows the result. A hand-entered purchase and a later download of that same purchase can both remain. The user decides which row to keep.
+- Tokens stay in the server process. SimpleFIN is not a provider.
 
 ## Phase 7: AI assistant
 

@@ -14,6 +14,10 @@ class BudgetStore extends ChangeNotifier {
   bool loading = false;
   String? error;
   String currency = 'USD';
+  FileSettings? fileSettings;
+  MonthSummary? summary;
+  MonthSummary? homeSummary;
+  List<AllocationRule> allocations = [];
   List<Account> accounts = [];
   List<Category> categories = [];
   BudgetMonth? budget;
@@ -52,8 +56,12 @@ class BudgetStore extends ChangeNotifier {
     notifyListeners();
     try {
       serverUp = await api.health();
+      fileSettings = await api.settings();
+      summary = await api.summary(period);
+      homeSummary = period == currentPeriod() ? summary : await api.summary(currentPeriod());
       accounts = await api.accounts();
       categories = await api.categories();
+      allocations = await api.allocations();
       budget = await api.budget(period);
       currency = budget?.currency ?? 'USD';
       transactions = await api.transactions(period);
@@ -88,14 +96,156 @@ class BudgetStore extends ChangeNotifier {
     await refresh();
   }
 
+  Future<void> setBudgetType(String type) async {
+    final previous = fileSettings;
+    fileSettings = _withSettings(fileSettings, budgetType: type);
+    notifyListeners();
+    try {
+      fileSettings = await api.updateSettings({'budget_type': type});
+      summary = await api.summary(period);
+      categories = await api.categories();
+      budget = await api.budget(period);
+      error = null;
+    } on ApiException catch (err) {
+      fileSettings = previous;
+      error = err.message;
+    } catch (_) {
+      fileSettings = previous;
+      error = 'Cannot reach the server.';
+    }
+    notifyListeners();
+  }
+
+  Future<void> setBreakdown({bool? useWeek, bool? useDay}) async {
+    final previous = fileSettings;
+    fileSettings = _withSettings(fileSettings, useWeek: useWeek, useDay: useDay);
+    notifyListeners();
+    try {
+      final payload = <String, dynamic>{};
+      if (useWeek != null) {
+        payload['use_week'] = useWeek;
+      }
+      if (useDay != null) {
+        payload['use_day'] = useDay;
+      }
+      fileSettings = await api.updateSettings(payload);
+      summary = await api.summary(period);
+      error = null;
+    } on ApiException catch (err) {
+      fileSettings = previous;
+      error = err.message;
+    } catch (_) {
+      fileSettings = previous;
+      error = 'Cannot reach the server.';
+    }
+    notifyListeners();
+  }
+
+  FileSettings _withSettings(FileSettings? current, {String? budgetType, bool? useWeek, bool? useDay}) {
+    return FileSettings(
+      currency: current?.currency ?? currency,
+      weekStartsOn: current?.weekStartsOn ?? 'mon',
+      useWeek: useWeek ?? current?.useWeek ?? false,
+      useDay: useDay ?? current?.useDay ?? false,
+      financialGoal: current?.financialGoal,
+      budgetType: budgetType ?? current?.budgetType,
+    );
+  }
+
+  Future<bool> saveBudgetSettings({
+    required String type,
+    required List<Map<String, dynamic>> rules,
+    required Map<String, bool> carryOver,
+  }) async {
+    try {
+      if (fileSettings?.budgetType != type) {
+        fileSettings = await api.updateSettings({'budget_type': type});
+      }
+      if (type == 'fifty_thirty_twenty' || type == 'pay_yourself_first') {
+        final payload = <Map<String, dynamic>>[];
+        for (final rule in rules) {
+          final name = (rule['name'] as String).trim();
+          if (name.isEmpty) {
+            error = 'Each rule needs a category name.';
+            notifyListeners();
+            return false;
+          }
+          var categoryId = rule['category_id'] as String?;
+          final named = _categoryNamed(name);
+          if (categoryId == null && named != null) {
+            categoryId = named.id;
+          }
+          if (categoryId == null) {
+            categoryId = (await api.createCategory(name: name, kind: 'expense')).id;
+          } else {
+            final current = _categoryById(categoryId);
+            if (current != null && current.name != name) {
+              await api.updateCategory(categoryId, {'name': name});
+            }
+          }
+          payload.add({
+            'category_id': categoryId,
+            'role': rule['role'],
+            'percent_bps': rule['percent_bps'],
+            'amount_cents': rule['amount_cents'],
+            'account_ids': rule['role'] == 'spending' ? <String>[] : rule['account_ids'],
+          });
+        }
+        allocations = await api.replaceAllocations(payload);
+      }
+      if (type == 'envelope') {
+        for (final entry in carryOver.entries) {
+          await api.updateCategory(entry.key, {'carry_over': entry.value});
+        }
+      }
+      await refresh();
+      return true;
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+      return false;
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Category? _categoryNamed(String name) {
+    final lower = name.toLowerCase();
+    for (final category in categories) {
+      if (category.name.toLowerCase() == lower) {
+        return category;
+      }
+    }
+    return null;
+  }
+
+  Category? _categoryById(String id) {
+    for (final category in categories) {
+      if (category.id == id) {
+        return category;
+      }
+    }
+    return null;
+  }
+
   Future<void> addAccount(String name, String kind, int opening) async {
     await api.createAccount(name: name, kind: kind, openingBalanceCents: opening);
     await refresh();
   }
 
   Future<void> addCategory(String name, String kind) async {
-    await api.createCategory(name: name, kind: kind);
-    await refresh();
+    try {
+      await api.createCategory(name: name, kind: kind);
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
   }
 
   Future<void> savePlans(Map<String, int> plans) async {
@@ -107,8 +257,16 @@ class BudgetStore extends ChangeNotifier {
   }
 
   Future<void> addTransaction(Map<String, dynamic> payload) async {
-    await api.createTransaction(payload);
-    await refresh();
+    try {
+      await api.createTransaction(payload);
+      await refresh();
+    } on ApiException catch (err) {
+      error = err.message;
+      notifyListeners();
+    } catch (_) {
+      error = 'Cannot reach the server.';
+      notifyListeners();
+    }
   }
 
   Future<void> removeTransaction(String id) async {

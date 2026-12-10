@@ -5,6 +5,120 @@ import 'models.dart';
 import 'money.dart';
 import 'store.dart';
 
+const budgetTypes = <String, String>{
+  'fifty_thirty_twenty': '50/30/20',
+  'envelope': 'Envelope',
+  'pay_yourself_first': 'Pay yourself first',
+  'no_budget': 'No budget',
+  'zero_based': 'Zero-based',
+};
+
+class DashboardScreen extends StatelessWidget {
+  const DashboardScreen({super.key, required this.store});
+
+  final BudgetStore store;
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = store.homeSummary;
+    final type = store.fileSettings?.budgetType;
+    final typeLabel = type == null ? 'Not chosen' : (budgetTypes[type] ?? type);
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        Text(currentPeriod(), style: Theme.of(context).textTheme.headlineSmall),
+        const SizedBox(height: 8),
+        Text('Budget type', style: Theme.of(context).textTheme.titleMedium),
+        Text(typeLabel),
+        const SizedBox(height: 16),
+        if (summary == null)
+          const Text('No summary yet.')
+        else ...[
+          _moneyLine(context, 'Total income', summary.incomeCents),
+          _moneyLine(context, 'Total spending', summary.outflowsCents),
+          _moneyLine(
+            context,
+            'Net worth',
+            summary.netCents,
+            onTap: () => _netWorthDetails(context),
+          ),
+        ],
+      ],
+    );
+  }
+
+  void _netWorthDetails(BuildContext context) {
+    final assets = store.accounts.where((account) => !account.isDebt).toList();
+    final liabilities = store.accounts.where((account) => account.isDebt).toList();
+    final assetTotal = assets.fold<int>(0, (sum, account) => sum + account.balanceCents);
+    final liabilityTotal = liabilities.fold<int>(0, (sum, account) => sum + account.balanceCents);
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Net worth'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Assets', style: Theme.of(context).textTheme.titleMedium),
+              if (assets.isEmpty) const Text('No asset accounts.'),
+              for (final account in assets) _accountLine(account),
+              _moneyLine(context, 'Total assets', assetTotal),
+              const SizedBox(height: 12),
+              Text('Liabilities', style: Theme.of(context).textTheme.titleMedium),
+              if (liabilities.isEmpty) const Text('No cards or loans.'),
+              for (final account in liabilities) _accountLine(account),
+              _moneyLine(context, 'Total liabilities', liabilityTotal),
+              const Divider(),
+              _moneyLine(context, 'Net worth', assetTotal - liabilityTotal),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Widget _accountLine(Account account) {
+    const labels = {
+      'checking': 'Checking account',
+      'savings': 'Savings account',
+      'cash': 'Cash',
+      'credit': 'Credit card',
+      'loan': 'Loan',
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Expanded(child: Text('${account.name} · ${labels[account.kind] ?? account.kind}')),
+          Text(formatCents(account.balanceCents)),
+        ],
+      ),
+    );
+  }
+
+  Widget _moneyLine(BuildContext context, String label, int cents, {VoidCallback? onTap}) {
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          Expanded(child: Text(label, style: Theme.of(context).textTheme.titleMedium)),
+          Text(formatCents(cents), style: Theme.of(context).textTheme.titleMedium),
+          if (onTap != null) const Icon(Icons.chevron_right),
+        ],
+      ),
+    );
+    if (onTap == null) {
+      return row;
+    }
+    return InkWell(onTap: onTap, child: row);
+  }
+}
+
 class BudgetScreen extends StatelessWidget {
   const BudgetScreen({super.key, required this.store});
 
@@ -39,6 +153,19 @@ class BudgetScreen extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 8),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Weekly shares'),
+          value: store.fileSettings?.useWeek ?? false,
+          onChanged: (value) => store.setBreakdown(useWeek: value),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Daily shares'),
+          value: store.fileSettings?.useDay ?? false,
+          onChanged: (value) => store.setBreakdown(useDay: value),
+        ),
+        const SizedBox(height: 8),
         Text(
           'Plans are for this month only. Unspent amounts stay in this month.',
           style: Theme.of(context).textTheme.bodyMedium,
@@ -65,14 +192,10 @@ class BudgetScreen extends StatelessWidget {
             children: [
               TextField(controller: name, decoration: const InputDecoration(labelText: 'Name')),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: kind,
-                decoration: const InputDecoration(labelText: 'Kind'),
-                items: const [
-                  DropdownMenuItem(value: 'expense', child: Text('Expense')),
-                  DropdownMenuItem(value: 'income', child: Text('Income')),
-                ],
-                onChanged: (value) => setLocal(() => kind = value ?? 'expense'),
+              _ChoiceList(
+                groupValue: kind,
+                choices: const {'expense': 'Expense', 'income': 'Income'},
+                onChanged: (value) => setLocal(() => kind = value),
               ),
             ],
           ),
@@ -351,15 +474,18 @@ class ActivityScreen extends StatelessWidget {
                 const SizedBox(height: 12),
                 TextField(controller: amount, decoration: const InputDecoration(labelText: 'Amount')),
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue: kind,
-                  items: const [
-                    DropdownMenuItem(value: 'expense', child: Text('Expense')),
-                    DropdownMenuItem(value: 'income', child: Text('Income')),
-                    DropdownMenuItem(value: 'transfer', child: Text('Transfer')),
-                    DropdownMenuItem(value: 'debt_payment', child: Text('Debt payment')),
-                  ],
-                  onChanged: (value) => setLocal(() => kind = value ?? 'expense'),
+                _ChoiceList(
+                  groupValue: kind,
+                  choices: const {
+                    'expense': 'Expense',
+                    'income': 'Income',
+                    'transfer': 'Transfer',
+                    'debt_payment': 'Debt payment',
+                  },
+                  onChanged: (value) => setLocal(() {
+                    kind = value;
+                    categoryId = _categoryForKind(store, value);
+                  }),
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
@@ -383,14 +509,18 @@ class ActivityScreen extends StatelessWidget {
                 ],
                 if (kind == 'expense' || kind == 'income') ...[
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: categoryId,
-                    decoration: const InputDecoration(labelText: 'Category'),
-                    items: store.categories
-                        .where((category) => category.kind == kind)
-                        .map((category) => DropdownMenuItem(value: category.id, child: Text(category.name)))
-                        .toList(),
-                    onChanged: (value) => setLocal(() => categoryId = value),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('Category', style: Theme.of(context).textTheme.titleSmall),
+                  ),
+                  _ChoiceList(
+                    groupValue: categoryId ?? '',
+                    choices: {
+                      '': 'No category',
+                      for (final category in store.categories.where((category) => category.kind == kind))
+                        category.id: category.name,
+                    },
+                    onChanged: (value) => setLocal(() => categoryId = value.isEmpty ? null : value),
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -424,6 +554,8 @@ class ActivityScreen extends StatelessWidget {
       ),
     );
     final cents = parseDollars(amount.text);
+    final matchingCategory = categoryId != null &&
+        store.categories.any((category) => category.id == categoryId && category.kind == kind);
     if (saved == true && payee.text.trim().isNotEmpty && cents != null && cents > 0) {
       await store.addTransaction({
         'account_id': accountId,
@@ -431,7 +563,9 @@ class ActivityScreen extends StatelessWidget {
         'payee': payee.text.trim(),
         'amount_cents': cents,
         'kind': kind,
-        'category_id': kind == 'expense' || kind == 'income' ? categoryId : null,
+        'category_id': kind == 'expense' || kind == 'income'
+            ? (matchingCategory ? categoryId : null)
+            : null,
         'counterparty_account_id': kind == 'transfer' || kind == 'debt_payment' ? otherId : null,
         'note': note.text,
       });
@@ -809,6 +943,477 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     _message.clear();
     await widget.store.sendChat(text);
+  }
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key, required this.store});
+
+  final BudgetStore store;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  String? _type;
+  List<_RuleDraft> _rules = [];
+  Map<String, bool> _carry = {};
+  var _saving = false;
+  var _dirty = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_onStore);
+    _load(widget.store.fileSettings?.budgetType);
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_onStore);
+    _disposeRules(_rules);
+    super.dispose();
+  }
+
+  void _onStore() {
+    if (!mounted || _dirty || _saving) {
+      return;
+    }
+    final previous = _rules;
+    setState(() => _load(widget.store.fileSettings?.budgetType));
+    _disposeRulesLater(previous);
+  }
+
+  void _load(String? type) {
+    final saved = widget.store.fileSettings?.budgetType;
+    _type = type;
+    _rules = _rulesFor(type, saved);
+    _carry = _carryFor(type, saved);
+  }
+
+  List<_RuleDraft> _rulesFor(String? type, String? saved) {
+    if (type == 'fifty_thirty_twenty' || type == 'pay_yourself_first') {
+      if (type == saved) {
+        return widget.store.allocations.map(_RuleDraft.fromRule).toList();
+      }
+      final defaults = type == 'fifty_thirty_twenty'
+          ? [
+              _RuleDraft.named('Needs', 'spending', percent: '50'),
+              _RuleDraft.named('Wants', 'spending', percent: '30'),
+              _RuleDraft.named('Savings', 'savings', percent: '20'),
+            ]
+          : [_RuleDraft.named('Savings', 'savings', percent: '20')];
+      for (final rule in defaults) {
+        rule.categoryId = _categoryIdNamed(rule.name.text);
+      }
+      return defaults;
+    }
+    return [];
+  }
+
+  Map<String, bool> _carryFor(String? type, String? saved) {
+    if (type != 'envelope') {
+      return {};
+    }
+    return {
+      for (final category in widget.store.categories.where((category) => category.kind == 'expense'))
+        category.id: type == saved ? category.carryOver : true,
+    };
+  }
+
+  String? _categoryIdNamed(String name) {
+    final lower = name.trim().toLowerCase();
+    for (final category in widget.store.categories) {
+      if (category.name.toLowerCase() == lower) {
+        return category.id;
+      }
+    }
+    return null;
+  }
+
+  void _selectType(String value) {
+    if (value == _type) {
+      return;
+    }
+    final previous = _rules;
+    setState(() {
+      _dirty = true;
+      _load(value);
+    });
+    _disposeRulesLater(previous);
+  }
+
+  void _disposeRules(List<_RuleDraft> rules) {
+    for (final rule in rules) {
+      rule.dispose();
+    }
+  }
+
+  void _disposeRulesLater(List<_RuleDraft> rules) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        _disposeRules(rules);
+        return;
+      }
+      _disposeRules(rules);
+    });
+  }
+
+  void _addRule() {
+    setState(() {
+      _dirty = true;
+      _rules = [
+        ..._rules,
+        _RuleDraft.named(
+          '',
+          _type == 'pay_yourself_first' ? 'savings' : 'spending',
+          percent: '',
+        ),
+      ];
+    });
+  }
+
+  void _removeRule(_RuleDraft rule) {
+    final next = [..._rules]..remove(rule);
+    setState(() {
+      _dirty = true;
+      _rules = next;
+    });
+    _disposeRulesLater([rule]);
+  }
+
+  Future<void> _save() async {
+    final type = _type;
+    if (type == null || _saving) {
+      return;
+    }
+    final rules = <Map<String, dynamic>>[];
+    if (type == 'fifty_thirty_twenty' || type == 'pay_yourself_first') {
+      for (final rule in _rules) {
+        final usePercent = type == 'fifty_thirty_twenty' || rule.usePercent;
+        rules.add({
+          'category_id': rule.categoryId,
+          'name': rule.name.text,
+          'role': rule.role,
+          'percent_bps': usePercent ? _percentToBps(rule.percent.text) : null,
+          'amount_cents': usePercent ? null : parseDollars(rule.amount.text),
+          'account_ids': rule.accounts.toList(),
+        });
+      }
+    }
+    setState(() => _saving = true);
+    final saved = await widget.store.saveBudgetSettings(type: type, rules: rules, carryOver: _carry);
+    if (!mounted) {
+      return;
+    }
+    final previous = _rules;
+    setState(() {
+      _saving = false;
+      if (saved) {
+        _dirty = false;
+        _load(widget.store.fileSettings?.budgetType);
+      }
+    });
+    if (saved) {
+      _disposeRulesLater(previous);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final type = _type;
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        Text('Budget settings', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 12),
+        DropdownMenu<String>(
+          key: ValueKey(widget.store.fileSettings?.budgetType),
+          initialSelection: type,
+          label: const Text('Budget type'),
+          expandedInsets: EdgeInsets.zero,
+          dropdownMenuEntries: [
+            for (final entry in budgetTypes.entries) DropdownMenuEntry<String>(value: entry.key, label: entry.value),
+          ],
+          onSelected: (value) {
+            if (value != null) {
+              _selectType(value);
+            }
+          },
+        ),
+        const SizedBox(height: 16),
+        if (type == null)
+          const Text('Choose a budget type.')
+        else if (type == 'no_budget')
+          const Text('This type has no plan rules.')
+        else if (type == 'zero_based')
+          const Text(
+            'Assign this month\'s income on the Budget screen. The assigned amounts have to equal that month\'s income.',
+          )
+        else if (type == 'envelope') ...[
+          if (_carry.isEmpty)
+            const Text('Add an expense category on the Budget screen. Each one can carry a leftover into the next month.')
+          else
+            for (final category in widget.store.categories.where((category) => _carry.containsKey(category.id)))
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(category.name),
+                subtitle: const Text('Carry leftover into next month'),
+                value: _carry[category.id] ?? false,
+                onChanged: (value) => setState(() {
+                  _dirty = true;
+                  _carry[category.id] = value;
+                }),
+              ),
+        ] else ...[
+          Text(
+            type == 'fifty_thirty_twenty'
+                ? 'Percentages have to add up to 100%.'
+                : 'Each set-aside is a percentage or a fixed amount.',
+          ),
+          const SizedBox(height: 8),
+          for (final rule in _rules) _ruleCard(rule),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _addRule,
+              icon: const Icon(Icons.add),
+              label: Text(type == 'pay_yourself_first' ? 'Add set-aside' : 'Add rule'),
+            ),
+          ),
+        ],
+        const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed: type == null || _saving ? null : _save,
+            child: Text(_saving ? 'Saving' : 'Save'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _ruleCard(_RuleDraft rule) {
+    final type = _type;
+    final roles = type == 'pay_yourself_first'
+        ? const {'savings': 'Savings', 'debt_paydown': 'Debt paydown'}
+        : const {'spending': 'Spending', 'savings': 'Savings'};
+    final accounts = widget.store.accounts.where((account) {
+      if (rule.role == 'savings') {
+        return account.kind == 'savings';
+      }
+      if (rule.role == 'debt_paydown') {
+        return account.isDebt;
+      }
+      return false;
+    }).toList();
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: rule.name,
+                    decoration: const InputDecoration(labelText: 'Category'),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Remove',
+                  onPressed: () => _removeRule(rule),
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            DropdownMenu<String>(
+              key: ValueKey('${identityHashCode(rule)}-${rule.role}'),
+              initialSelection: roles.containsKey(rule.role) ? rule.role : roles.keys.first,
+              label: const Text('Role'),
+              dropdownMenuEntries: [
+                for (final entry in roles.entries) DropdownMenuEntry<String>(value: entry.key, label: entry.value),
+              ],
+              onSelected: (value) {
+                if (value == null || value == rule.role) {
+                  return;
+                }
+                setState(() {
+                  _dirty = true;
+                  rule.role = value;
+                  rule.accounts.clear();
+                });
+              },
+            ),
+            if (type == 'fifty_thirty_twenty') ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: rule.percent,
+                decoration: const InputDecoration(labelText: 'Percentage'),
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              ),
+            ] else ...[
+              RadioGroup<bool>(
+                groupValue: rule.usePercent,
+                onChanged: (value) {
+                  if (value != null) {
+                    setState(() {
+                      _dirty = true;
+                      rule.usePercent = value;
+                    });
+                  }
+                },
+                child: const Column(
+                  children: [
+                    RadioListTile<bool>(title: Text('Percentage'), value: true),
+                    RadioListTile<bool>(title: Text('Fixed amount'), value: false),
+                  ],
+                ),
+              ),
+              TextField(
+                controller: rule.usePercent ? rule.percent : rule.amount,
+                decoration: InputDecoration(labelText: rule.usePercent ? 'Percentage' : 'Amount'),
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              ),
+            ],
+            if (rule.role != 'spending') ...[
+              const SizedBox(height: 8),
+              Text(rule.role == 'savings' ? 'Savings accounts' : 'Cards and loans'),
+              if (accounts.isEmpty)
+                Text(rule.role == 'savings' ? 'No savings accounts yet.' : 'No cards or loans yet.')
+              else
+                for (final account in accounts)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(account.name),
+                    value: rule.accounts.contains(account.id),
+                    onChanged: (value) {
+                      setState(() {
+                        _dirty = true;
+                        if (value ?? false) {
+                          rule.accounts.add(account.id);
+                        } else {
+                          rule.accounts.remove(account.id);
+                        }
+                      });
+                    },
+                  ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RuleDraft {
+  _RuleDraft({
+    this.categoryId,
+    required String name,
+    required this.role,
+    required String percent,
+    required String amount,
+    required this.usePercent,
+    Set<String>? accounts,
+  }) : name = TextEditingController(text: name),
+       percent = TextEditingController(text: percent),
+       amount = TextEditingController(text: amount),
+       accounts = accounts ?? <String>{};
+
+  String? categoryId;
+  final TextEditingController name;
+  String role;
+  final TextEditingController percent;
+  final TextEditingController amount;
+  bool usePercent;
+  final Set<String> accounts;
+
+  factory _RuleDraft.named(String name, String role, {required String percent}) {
+    return _RuleDraft(name: name, role: role, percent: percent, amount: '', usePercent: true);
+  }
+
+  factory _RuleDraft.fromRule(AllocationRule rule) {
+    return _RuleDraft(
+      categoryId: rule.categoryId,
+      name: rule.name,
+      role: rule.role,
+      percent: rule.percentBps == null ? '' : _formatPercent(rule.percentBps!),
+      amount: rule.amountCents == null ? '' : formatCents(rule.amountCents!),
+      usePercent: rule.percentBps != null,
+      accounts: rule.accountIds.toSet(),
+    );
+  }
+
+  void dispose() {
+    name.dispose();
+    percent.dispose();
+    amount.dispose();
+  }
+}
+
+String _formatPercent(int bps) {
+  final whole = bps ~/ 100;
+  final fraction = bps % 100;
+  if (fraction == 0) {
+    return '$whole';
+  }
+  if (fraction % 10 == 0) {
+    return '$whole.${fraction ~/ 10}';
+  }
+  return '$whole.${fraction.toString().padLeft(2, '0')}';
+}
+
+int? _percentToBps(String text) {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  final parts = trimmed.split('.');
+  if (parts.length > 2 || parts.first.isEmpty || !RegExp(r'^\d+$').hasMatch(parts.first)) {
+    return null;
+  }
+  if (parts.length == 2 && (parts[1].isEmpty || parts[1].length > 2 || !RegExp(r'^\d+$').hasMatch(parts[1]))) {
+    return null;
+  }
+  final whole = int.parse(parts.first);
+  final fraction = parts.length == 2 ? int.parse(parts[1].padRight(2, '0')) : 0;
+  return whole * 100 + fraction;
+}
+
+String? _categoryForKind(BudgetStore store, String kind) {
+  if (kind != 'expense' && kind != 'income') {
+    return null;
+  }
+  return store.categories.where((category) => category.kind == kind).map((category) => category.id).firstOrNull;
+}
+
+class _ChoiceList extends StatelessWidget {
+  const _ChoiceList({required this.groupValue, required this.choices, required this.onChanged});
+
+  final String? groupValue;
+  final Map<String, String> choices;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return RadioGroup<String>(
+      groupValue: groupValue,
+      onChanged: (value) {
+        if (value != null) {
+          onChanged(value);
+        }
+      },
+      child: Column(
+        children: [
+          for (final entry in choices.entries) RadioListTile<String>(title: Text(entry.value), value: entry.key),
+        ],
+      ),
+    );
   }
 }
 

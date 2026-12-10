@@ -62,6 +62,36 @@ class BudgetApi {
     return Category.fromJson(body as Map<String, dynamic>);
   }
 
+  Future<Category> updateCategory(String id, Map<String, dynamic> payload) async {
+    final body = await _send('PATCH', '/categories/$id', payload);
+    return Category.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<List<AllocationRule>> allocations() async {
+    final body = await _get('/allocations');
+    return (body as List<dynamic>).map((item) => AllocationRule.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<AllocationRule>> replaceAllocations(List<Map<String, dynamic>> rules) async {
+    final body = await _send('PUT', '/allocations', {'rules': rules});
+    return (body as List<dynamic>).map((item) => AllocationRule.fromJson(item as Map<String, dynamic>)).toList();
+  }
+
+  Future<FileSettings> settings() async {
+    final body = await _get('/settings');
+    return FileSettings.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<FileSettings> updateSettings(Map<String, dynamic> payload) async {
+    final body = await _send('PUT', '/settings', payload);
+    return FileSettings.fromJson(body as Map<String, dynamic>);
+  }
+
+  Future<MonthSummary> summary(String period) async {
+    final body = await _get('/summary', {'period': period});
+    return MonthSummary.fromJson(body as Map<String, dynamic>);
+  }
+
   Future<BudgetMonth> budget(String period) async {
     final body = await _get('/budget', {'period': period});
     return BudgetMonth.fromJson(body as Map<String, dynamic>);

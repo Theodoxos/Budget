@@ -35,21 +35,25 @@ class _BudgetAppState extends State<BudgetApp> {
   Widget build(BuildContext context) {
     final store = widget.store;
     final pages = [
+      DashboardScreen(store: store),
       BudgetScreen(store: store),
       AccountsScreen(store: store),
       ActivityScreen(store: store),
       ImportScreen(store: store),
       BanksScreen(store: store),
       ChatScreen(store: store),
+      SettingsScreen(store: store),
     ];
-    const labels = ['Budget', 'Accounts', 'Activity', 'Import', 'Banks', 'Assistant'];
+    const labels = ['Dashboard', 'Budget', 'Accounts', 'Activity', 'Import', 'Banks', 'Assistant', 'Settings'];
     const icons = [
+      Icons.dashboard_outlined,
       Icons.calendar_month,
       Icons.account_balance_wallet,
       Icons.receipt_long,
       Icons.upload_file,
       Icons.account_balance,
       Icons.chat_bubble_outline,
+      Icons.tune,
     ];
     return MaterialApp(
       title: 'Budget',

@@ -385,6 +385,313 @@ pub fn validate_transaction(draft: &TxDraft) -> Result<(), CoreError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    pub fn parse(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "mon" => Ok(Self::Mon),
+            "tue" => Ok(Self::Tue),
+            "wed" => Ok(Self::Wed),
+            "thu" => Ok(Self::Thu),
+            "fri" => Ok(Self::Fri),
+            "sat" => Ok(Self::Sat),
+            "sun" => Ok(Self::Sun),
+            other => Err(CoreError::Message(format!("unknown weekday {other}"))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mon => "mon",
+            Self::Tue => "tue",
+            Self::Wed => "wed",
+            Self::Thu => "thu",
+            Self::Fri => "fri",
+            Self::Sat => "sat",
+            Self::Sun => "sun",
+        }
+    }
+
+    fn time_weekday(self) -> time::Weekday {
+        match self {
+            Self::Mon => time::Weekday::Monday,
+            Self::Tue => time::Weekday::Tuesday,
+            Self::Wed => time::Weekday::Wednesday,
+            Self::Thu => time::Weekday::Thursday,
+            Self::Fri => time::Weekday::Friday,
+            Self::Sat => time::Weekday::Saturday,
+            Self::Sun => time::Weekday::Sunday,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetWorth {
+    pub assets_cents: i64,
+    pub liabilities_cents: i64,
+    pub net_cents: i64,
+}
+
+pub fn net_worth(accounts: &[(AccountKind, i64)]) -> NetWorth {
+    let mut assets_cents = 0;
+    let mut liabilities_cents = 0;
+    for (kind, balance) in accounts {
+        if kind.is_debt() {
+            liabilities_cents += *balance;
+        } else {
+            assets_cents += *balance;
+        }
+    }
+    NetWorth {
+        assets_cents,
+        liabilities_cents,
+        net_cents: assets_cents - liabilities_cents,
+    }
+}
+
+pub fn nearest_percent(income_cents: i64, percent_bps: i64) -> i64 {
+    let product = income_cents as i128 * percent_bps as i128;
+    let divisor = 10_000i128;
+    let rounded = if product >= 0 {
+        (product + divisor / 2) / divisor
+    } else {
+        (product - divisor / 2) / divisor
+    };
+    rounded as i64
+}
+
+/// Monthly cents for a percentage plan that must total the month's income.
+/// Each share except the last is rounded to the nearest cent. The last share
+/// absorbs the leftover so the shares add up to `income_cents`.
+pub fn allocate_percentages(income_cents: i64, percent_bps: &[i64]) -> Vec<i64> {
+    if percent_bps.is_empty() {
+        return Vec::new();
+    }
+    if income_cents == 0 {
+        return vec![0; percent_bps.len()];
+    }
+    let mut amounts = Vec::with_capacity(percent_bps.len());
+    let mut assigned = 0i64;
+    for (index, bps) in percent_bps.iter().enumerate() {
+        if index + 1 == percent_bps.len() {
+            amounts.push(income_cents - assigned);
+        } else {
+            let share = nearest_percent(income_cents, *bps);
+            assigned += share;
+            amounts.push(share);
+        }
+    }
+    amounts
+}
+
+pub fn daily_shares(planned_cents: i64, day_count: usize) -> Vec<i64> {
+    if day_count == 0 {
+        return Vec::new();
+    }
+    let days = day_count as i64;
+    let base = planned_cents / days;
+    let mut shares = vec![base; day_count];
+    let remainder = planned_cents - base * days;
+    if let Some(last) = shares.last_mut() {
+        *last += remainder;
+    }
+    shares
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatedShare {
+    pub date: String,
+    pub planned_cents: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeekShare {
+    pub start: String,
+    pub end: String,
+    pub planned_cents: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonthShares {
+    pub days: Vec<DatedShare>,
+    pub weeks: Vec<WeekShare>,
+}
+
+pub fn month_shares(
+    period: &str,
+    week_starts_on: Weekday,
+    planned_cents: i64,
+) -> Result<MonthShares, CoreError> {
+    parse_period(period)?;
+    let year: i32 = period[..4].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    let month_num: u8 = period[5..7].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    let month = Month::try_from(month_num).map_err(|_| CoreError::Message("invalid period".into()))?;
+    let mut date = time::Date::from_calendar_date(year, month, 1)
+        .map_err(|_| CoreError::Message("invalid period".into()))?;
+    let count = month.length(year) as usize;
+    let amounts = daily_shares(planned_cents, count);
+    let mut built = Vec::with_capacity(count);
+    for amount in amounts {
+        built.push((date, amount));
+        date = date
+            .next_day()
+            .ok_or_else(|| CoreError::Message("invalid period".into()))?;
+    }
+    let days = built
+        .iter()
+        .map(|(day, amount)| DatedShare {
+            date: format_date(*day),
+            planned_cents: *amount,
+        })
+        .collect();
+    let start_on = week_starts_on.time_weekday();
+    let mut weeks = Vec::new();
+    let mut chunk: Vec<(time::Date, i64)> = Vec::new();
+    for item in built {
+        if !chunk.is_empty() && item.0.weekday() == start_on {
+            weeks.push(week_from(&chunk));
+            chunk.clear();
+        }
+        chunk.push(item);
+    }
+    if !chunk.is_empty() {
+        weeks.push(week_from(&chunk));
+    }
+    Ok(MonthShares { days, weeks })
+}
+
+fn week_from(chunk: &[(time::Date, i64)]) -> WeekShare {
+    let planned_cents = chunk.iter().map(|(_, amount)| *amount).sum();
+    WeekShare {
+        start: format_date(chunk[0].0),
+        end: format_date(chunk[chunk.len() - 1].0),
+        planned_cents,
+    }
+}
+
+fn format_date(date: time::Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+pub fn carry_forward(carried_in: i64, assigned: i64, spent: i64, carry_over: bool) -> i64 {
+    if !carry_over {
+        return 0;
+    }
+    (carried_in + assigned - spent).max(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanRole {
+    Spending,
+    Savings,
+    DebtPaydown,
+}
+
+impl PlanRole {
+    pub fn parse(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "spending" => Ok(Self::Spending),
+            "savings" => Ok(Self::Savings),
+            "debt_paydown" => Ok(Self::DebtPaydown),
+            other => Err(CoreError::Message(format!("unknown plan role {other}"))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spending => "spending",
+            Self::Savings => "savings",
+            Self::DebtPaydown => "debt_paydown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleEvaluation {
+    pub checked: bool,
+    pub met: bool,
+    pub difference_cents: i64,
+}
+
+pub fn evaluate_rule(
+    role: PlanRole,
+    planned_cents: i64,
+    actual_cents: i64,
+    marked_accounts: bool,
+    income_cents: i64,
+    percentage: bool,
+) -> RuleEvaluation {
+    let waiting_for_income = percentage && income_cents == 0;
+    let checked = match role {
+        PlanRole::Spending => !waiting_for_income,
+        PlanRole::Savings | PlanRole::DebtPaydown => marked_accounts && !waiting_for_income,
+    };
+    if !checked {
+        return RuleEvaluation {
+            checked: false,
+            met: false,
+            difference_cents: 0,
+        };
+    }
+    let met = match role {
+        PlanRole::Spending => actual_cents <= planned_cents,
+        PlanRole::Savings | PlanRole::DebtPaydown => actual_cents >= planned_cents,
+    };
+    RuleEvaluation {
+        checked: true,
+        met,
+        difference_cents: if met {
+            0
+        } else {
+            (actual_cents - planned_cents).abs()
+        },
+    }
+}
+
+pub fn months_inclusive(start: &str, end: &str) -> Result<Vec<String>, CoreError> {
+    parse_period(start)?;
+    parse_period(end)?;
+    if start > end {
+        return Err(CoreError::Message("the start month is after the end month".into()));
+    }
+    let mut months = Vec::new();
+    let mut current = start.to_string();
+    loop {
+        months.push(current.clone());
+        if current == end {
+            break;
+        }
+        current = next_month(&current)?;
+    }
+    Ok(months)
+}
+
+pub fn next_month(period: &str) -> Result<String, CoreError> {
+    parse_period(period)?;
+    let year: i32 = period[..4].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    let month_num: u8 = period[5..7].parse().map_err(|_| CoreError::Message("invalid period".into()))?;
+    if month_num == 12 {
+        Ok(format!("{:04}-01", year + 1))
+    } else {
+        Ok(format!("{:04}-{:02}", year, month_num + 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +790,67 @@ mod tests {
     #[test]
     fn unix_epoch_date() {
         assert_eq!(unix_to_date(1704067200).unwrap(), "2024-01-01");
+    }
+
+    #[test]
+    fn net_worth_subtracts_liabilities_and_keeps_a_negative_asset() {
+        let accounts = [
+            (AccountKind::Checking, 10_000),
+            (AccountKind::Savings, 2_500),
+            (AccountKind::Credit, 4_000),
+            (AccountKind::Cash, -500),
+        ];
+        let worth = net_worth(&accounts);
+        assert_eq!(worth.assets_cents, 12_000);
+        assert_eq!(worth.liabilities_cents, 4_000);
+        assert_eq!(worth.net_cents, 8_000);
+    }
+
+    #[test]
+    fn percentage_plan_uses_month_income_and_the_last_share_absorbs_cents() {
+        assert_eq!(allocate_percentages(0, &[5000, 3000, 2000]), vec![0, 0, 0]);
+        assert_eq!(
+            allocate_percentages(100_000, &[5000, 3000, 2000]),
+            vec![50_000, 30_000, 20_000]
+        );
+        let rounded = allocate_percentages(100, &[3333, 3333, 3334]);
+        assert_eq!(rounded.iter().sum::<i64>(), 100);
+        assert_eq!(rounded[2], 100 - rounded[0] - rounded[1]);
+    }
+
+    #[test]
+    fn month_is_split_across_days_and_a_short_week_adds_those_days() {
+        let shares = month_shares("2026-04", Weekday::Mon, 50_000).unwrap();
+        assert_eq!(shares.days.len(), 30);
+        assert_eq!(shares.days.iter().map(|day| day.planned_cents).sum::<i64>(), 50_000);
+        assert!(shares.days.iter().all(|day| day.date.starts_with("2026-04-")));
+        let short = shares.weeks.iter().find(|week| week.start == "2026-04-27").unwrap();
+        let expected: i64 = shares
+            .days
+            .iter()
+            .filter(|day| day.date.as_str() >= "2026-04-27")
+            .map(|day| day.planned_cents)
+            .sum();
+        assert_eq!(short.planned_cents, expected);
+        assert_eq!(shares.weeks.iter().map(|week| week.planned_cents).sum::<i64>(), 50_000);
+    }
+
+    #[test]
+    fn envelope_carry_keeps_a_positive_leftover_only() {
+        assert_eq!(carry_forward(4_000, 10_000, 9_000, true), 5_000);
+        assert_eq!(carry_forward(4_000, 10_000, 15_000, true), 0);
+        assert_eq!(carry_forward(4_000, 10_000, 9_000, false), 0);
+    }
+
+    #[test]
+    fn savings_rule_is_unchecked_until_an_account_is_marked() {
+        let waiting = evaluate_rule(PlanRole::Savings, 20_000, 0, false, 100_000, true);
+        assert!(!waiting.checked);
+        let no_income = evaluate_rule(PlanRole::Spending, 0, 0, false, 0, true);
+        assert!(!no_income.checked);
+        let miss = evaluate_rule(PlanRole::Spending, 10_000, 12_000, false, 100_000, true);
+        assert!(miss.checked && !miss.met && miss.difference_cents == 2_000);
+        let saved = evaluate_rule(PlanRole::Savings, 20_000, 20_000, true, 100_000, true);
+        assert!(saved.checked && saved.met);
     }
 }

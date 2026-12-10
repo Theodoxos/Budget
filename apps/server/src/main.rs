@@ -14,7 +14,8 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use budget_core::current_period;
 use db::{
-    ChatMessage, Db, ImportReport, NewAccount, NewCategory, NewRecurring, NewTransaction,
+    ChatMessage, CategoryUpdate, Db, ImportReport, NewAccount, NewAllocation, NewCategory,
+    NewRecurring, NewSplit, NewTransaction, SettingsUpdate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,6 +86,9 @@ struct CategoryOut {
     id: String,
     name: String,
     kind: String,
+    budget_category_id: Option<String>,
+    hidden: bool,
+    carry_over: bool,
 }
 
 #[derive(Serialize)]
@@ -98,6 +102,13 @@ struct TransactionOut {
     category_id: Option<String>,
     counterparty_account_id: Option<String>,
     note: String,
+    splits: Vec<SplitOut>,
+}
+
+#[derive(Serialize)]
+struct SplitOut {
+    category_id: String,
+    amount_cents: i64,
 }
 
 #[derive(Serialize)]
@@ -140,11 +151,22 @@ struct ConnectionOut {
 #[derive(Serialize)]
 struct SettingsOut {
     currency: String,
+    week_starts_on: String,
+    use_week: bool,
+    use_day: bool,
+    financial_goal: Option<String>,
+    budget_type: Option<String>,
+    last_backup_on: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SettingsIn {
-    currency: String,
+    currency: Option<String>,
+    week_starts_on: Option<String>,
+    use_week: Option<bool>,
+    use_day: Option<bool>,
+    financial_goal: Option<String>,
+    budget_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,11 +187,48 @@ struct AccountPatch {
 struct CategoryIn {
     name: String,
     kind: String,
+    #[serde(default)]
+    budget_category_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CategoryPatch {
+    name: Option<String>,
+    budget_category_id: Option<Option<String>>,
+    hidden: Option<bool>,
+    carry_over: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct PayeeIn {
     name: String,
+}
+
+#[derive(Serialize)]
+struct PayeeOut {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct AllocationIn {
+    rules: Vec<AllocationRuleIn>,
+}
+
+#[derive(Deserialize)]
+struct AllocationRuleIn {
+    category_id: String,
+    role: String,
+    percent_bps: Option<i64>,
+    amount_cents: Option<i64>,
+    #[serde(default)]
+    account_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SplitIn {
+    category_id: String,
+    amount_cents: i64,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +242,8 @@ struct TransactionIn {
     counterparty_account_id: Option<String>,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    splits: Vec<SplitIn>,
 }
 
 #[derive(Deserialize)]
@@ -259,7 +320,11 @@ fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/accounts/{id}", get(get_account).patch(patch_account))
         .route("/categories", get(list_categories).post(create_category))
         .route("/categories/{id}", patch(patch_category))
+        .route("/payees", get(list_payees).post(create_payee))
+        .route("/payees/{id}", patch(patch_payee))
+        .route("/allocations", get(list_allocations).put(put_allocations))
         .route("/budget", get(get_budget).put(put_budget))
+        .route("/summary", get(get_summary))
         .route("/transactions", get(list_transactions).post(create_transaction))
         .route(
             "/transactions/{id}",
@@ -350,12 +415,21 @@ async fn require_token(
     }
 }
 
+fn settings_out(settings: db::Settings) -> SettingsOut {
+    SettingsOut {
+        currency: settings.currency,
+        week_starts_on: settings.week_starts_on,
+        use_week: settings.use_week,
+        use_day: settings.use_day,
+        financial_goal: settings.financial_goal,
+        budget_type: settings.budget_type,
+        last_backup_on: settings.last_backup_on,
+    }
+}
+
 async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsOut>, ApiError> {
     let db = state.lock_db()?;
-    let settings = db.settings()?;
-    Ok(Json(SettingsOut {
-        currency: settings.currency,
-    }))
+    Ok(Json(settings_out(db.settings()?)))
 }
 
 async fn put_settings(
@@ -363,10 +437,15 @@ async fn put_settings(
     Json(body): Json<SettingsIn>,
 ) -> Result<Json<SettingsOut>, ApiError> {
     let db = state.lock_db()?;
-    let settings = db.update_settings(&body.currency)?;
-    Ok(Json(SettingsOut {
-        currency: settings.currency,
-    }))
+    let settings = db.update_settings(&SettingsUpdate {
+        currency: body.currency,
+        week_starts_on: body.week_starts_on,
+        use_week: body.use_week,
+        use_day: body.use_day,
+        financial_goal: body.financial_goal,
+        budget_type: body.budget_type,
+    })?;
+    Ok(Json(settings_out(settings)))
 }
 
 async fn list_accounts(State(state): State<AppState>) -> Result<Json<Vec<AccountOut>>, ApiError> {
@@ -459,11 +538,7 @@ async fn list_categories(State(state): State<AppState>) -> Result<Json<Vec<Categ
     Ok(Json(
         db.list_categories()?
             .into_iter()
-            .map(|category| CategoryOut {
-                id: category.id,
-                name: category.name,
-                kind: category.kind,
-            })
+            .map(category_out)
             .collect(),
     ))
 }
@@ -473,15 +548,22 @@ async fn create_category(
     Json(body): Json<CategoryIn>,
 ) -> Result<Json<CategoryOut>, ApiError> {
     let db = state.lock_db()?;
-    let category = db.create_category(NewCategory {
+    let mut category = db.create_category(NewCategory {
         name: body.name,
         kind: body.kind,
     })?;
-    Ok(Json(CategoryOut {
-        id: category.id,
-        name: category.name,
-        kind: category.kind,
-    }))
+    if body.budget_category_id.is_some() {
+        category = db.update_category(
+            &category.id,
+            &CategoryUpdate {
+                name: None,
+                budget_category_id: Some(body.budget_category_id),
+                hidden: None,
+                carry_over: None,
+            },
+        )?;
+    }
+    Ok(Json(category_out(category)))
 }
 
 async fn patch_category(
@@ -490,12 +572,87 @@ async fn patch_category(
     Json(body): Json<CategoryPatch>,
 ) -> Result<Json<CategoryOut>, ApiError> {
     let db = state.lock_db()?;
-    let category = db.update_category(&id, &body.name)?;
-    Ok(Json(CategoryOut {
-        id: category.id,
-        name: category.name,
-        kind: category.kind,
+    let category = db.update_category(
+        &id,
+        &CategoryUpdate {
+            name: body.name,
+            budget_category_id: body.budget_category_id,
+            hidden: body.hidden,
+            carry_over: body.carry_over,
+        },
+    )?;
+    Ok(Json(category_out(category)))
+}
+
+async fn list_payees(State(state): State<AppState>) -> Result<Json<Vec<PayeeOut>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(
+        db.list_payees()?
+            .into_iter()
+            .map(|payee| PayeeOut {
+                id: payee.id,
+                name: payee.name,
+            })
+            .collect(),
+    ))
+}
+
+async fn create_payee(
+    State(state): State<AppState>,
+    Json(body): Json<PayeeIn>,
+) -> Result<Json<PayeeOut>, ApiError> {
+    let db = state.lock_db()?;
+    let payee = db.create_payee(&body.name)?;
+    Ok(Json(PayeeOut {
+        id: payee.id,
+        name: payee.name,
     }))
+}
+
+async fn patch_payee(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PayeeIn>,
+) -> Result<Json<PayeeOut>, ApiError> {
+    let db = state.lock_db()?;
+    let payee = db.update_payee(&id, &body.name)?;
+    Ok(Json(PayeeOut {
+        id: payee.id,
+        name: payee.name,
+    }))
+}
+
+async fn list_allocations(State(state): State<AppState>) -> Result<Json<Vec<db::AllocationRule>>, ApiError> {
+    let db = state.lock_db()?;
+    Ok(Json(db.list_allocations()?))
+}
+
+async fn put_allocations(
+    State(state): State<AppState>,
+    Json(body): Json<AllocationIn>,
+) -> Result<Json<Vec<db::AllocationRule>>, ApiError> {
+    let rules = body
+        .rules
+        .into_iter()
+        .map(|rule| NewAllocation {
+            category_id: rule.category_id,
+            role: rule.role,
+            percent_bps: rule.percent_bps,
+            amount_cents: rule.amount_cents,
+            account_ids: rule.account_ids,
+        })
+        .collect::<Vec<_>>();
+    let db = state.lock_db()?;
+    Ok(Json(db.replace_allocations(&rules)?))
+}
+
+async fn get_summary(
+    State(state): State<AppState>,
+    Query(query): Query<PeriodQuery>,
+) -> Result<Json<db::Summary>, ApiError> {
+    let db = state.lock_db()?;
+    let period = query.period.unwrap_or_else(current_period);
+    Ok(Json(db.summary(&period)?))
 }
 
 async fn get_budget(
@@ -570,7 +727,15 @@ async fn create_transaction(
         counterparty_account_id: body.counterparty_account_id,
         note: body.note,
         external_id: None,
-        require_category: true,
+        require_category: false,
+        splits: body
+            .splits
+            .into_iter()
+            .map(|split| NewSplit {
+                category_id: split.category_id,
+                amount_cents: split.amount_cents,
+            })
+            .collect(),
     })?;
     Ok(Json(transaction_out(transaction)))
 }
@@ -754,6 +919,17 @@ async fn get_chat(
     Ok(Json(db.list_chat(&thread_id)?))
 }
 
+fn category_out(category: db::Category) -> CategoryOut {
+    CategoryOut {
+        id: category.id,
+        name: category.name,
+        kind: category.kind,
+        budget_category_id: category.budget_category_id,
+        hidden: category.hidden,
+        carry_over: category.carry_over,
+    }
+}
+
 fn transaction_out(transaction: db::Transaction) -> TransactionOut {
     TransactionOut {
         id: transaction.id,
@@ -765,6 +941,14 @@ fn transaction_out(transaction: db::Transaction) -> TransactionOut {
         category_id: transaction.category_id,
         counterparty_account_id: transaction.counterparty_account_id,
         note: transaction.note,
+        splits: transaction
+            .splits
+            .into_iter()
+            .map(|split| SplitOut {
+                category_id: split.category_id,
+                amount_cents: split.amount_cents,
+            })
+            .collect(),
     }
 }
 
@@ -927,5 +1111,96 @@ mod tests {
             .unwrap();
         let accounts = body_json(listed).await;
         assert_eq!(accounts.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn summary_keeps_the_payee_string_and_the_monthly_plan() {
+        let app = test_app().await;
+        let account = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Checking","kind":"checking"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let account = body_json(account).await;
+        let account_id = account["id"].as_str().unwrap();
+
+        let settings = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"budget_type":"fifty_thirty_twenty","use_week":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings.status(), StatusCode::OK);
+        let settings = body_json(settings).await;
+        assert_eq!(settings["budget_type"], "fifty_thirty_twenty");
+        assert_eq!(settings["currency"], "USD");
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/transactions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"account_id":"{account_id}","posted_on":"2026-04-03","payee":"Payroll","amount_cents":100000,"kind":"income"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let transaction = body_json(created).await;
+        assert_eq!(transaction["payee"], "Payroll");
+
+        let summary = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/summary?period=2026-04")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.status(), StatusCode::OK);
+        let summary = body_json(summary).await;
+        assert_eq!(summary["income_cents"], 100_000);
+        assert_eq!(summary["money_in_cents"], 100_000);
+        assert_eq!(summary["net_cents"], 100_000);
+        let needs = summary["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["name"] == "Needs")
+            .unwrap();
+        assert_eq!(needs["planned_cents"], 50_000);
+        assert!(!summary["weeks"].as_array().unwrap().is_empty());
+        assert_eq!(summary["uncategorized"].as_array().unwrap().len(), 1);
+
+        let payees = app
+            .oneshot(
+                Request::builder()
+                    .uri("/payees")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let payees = body_json(payees).await;
+        assert_eq!(payees.as_array().unwrap()[0]["name"], "Payroll");
     }
 }
